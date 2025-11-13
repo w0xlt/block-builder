@@ -20,5 +20,6 @@ target_include_directories(sha256_mini PUBLIC external/sha256mini/include)
 # === Main executable ===
 add_executable(blk_proposal
     src/main.cpp
+    src/block_assembly.cpp
 )
 target_link_libraries(blk_proposal PRIVATE sha256_mini cpr::cpr nlohmann_json::nlohmann_json)
