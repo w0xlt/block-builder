@@ -1,7 +1,5 @@
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -13,13 +11,11 @@
 
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
-#include "sha256mini/sha256.h"
 #include "block_assembly.h"
 
 using json = nlohmann::json;
 using u8  = uint8_t;
 using u32 = uint32_t;
-using u64 = uint64_t;
 
 /* -------------------- Hex & helpers -------------------- */
 static std::string hex_encode(const std::vector<u8>& v) {
