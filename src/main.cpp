@@ -13,6 +13,8 @@
 #include <nlohmann/json.hpp>
 #include "block_assembly.h"
 
+#include <kernel/bitcoinkernel.h>
+
 using json = nlohmann::json;
 using u8  = uint8_t;
 using u32 = uint32_t;
@@ -56,6 +58,29 @@ static u32 parse_bits_be_to_u32(const std::string& bits_hex_be) {
     auto v = hex_decode(bits_hex_be);
     if (v.size()!=4) throw std::runtime_error("bits must be 4 bytes");
     return (u32(v[0])<<24)|(u32(v[1])<<16)|(u32(v[2])<<8)|u32(v[3]); // write LE later
+}
+
+// Map RPC URL port to a chain type (best-effort; only used for context-free checks).
+static btck_ChainType guess_chain_from_url(const std::string& url) {
+    if (url.find(":18443") != std::string::npos) return btck_ChainType_REGTEST;
+    if (url.find(":18332") != std::string::npos) return btck_ChainType_TESTNET;
+    if (url.find(":38332") != std::string::npos) return btck_ChainType_SIGNET;
+    return btck_ChainType_MAINNET;
+}
+
+static const char* reason_to_cstr(uint32_t r) {
+    switch (r) {
+        case btck_BlockValidationResult_UNSET: return "UNSET";
+        case btck_BlockValidationResult_CONSENSUS: return "CONSENSUS";
+        case btck_BlockValidationResult_CACHED_INVALID: return "CACHED_INVALID";
+        case btck_BlockValidationResult_INVALID_HEADER: return "INVALID_HEADER";
+        case btck_BlockValidationResult_MUTATED: return "MUTATED";
+        case btck_BlockValidationResult_MISSING_PREV: return "MISSING_PREV";
+        case btck_BlockValidationResult_INVALID_PREV: return "INVALID_PREV";
+        case btck_BlockValidationResult_TIME_FUTURE: return "TIME_FUTURE";
+        case btck_BlockValidationResult_HEADER_LOW_WORK: return "HEADER_LOW_WORK";
+    }
+    return "(unknown)";
 }
 
 /* -------------------- RPC -------------------- */
@@ -189,6 +214,37 @@ int main(int argc, char** argv) {
 
         // Proposal
         auto blk_hex = hex_encode(result.block_bytes);
+
+        // Kernel (context-free) validation: CheckBlock with merkle verification (no PoW).
+        {
+            btck_ChainParameters* chp = btck_chain_parameters_create(guess_chain_from_url(rpc_url));
+            btck_ContextOptions* opts = btck_context_options_create();
+            btck_context_options_set_chainparams(opts, chp);
+            btck_Context* kctx = btck_context_create(opts);
+            btck_chain_parameters_destroy(chp);
+            btck_context_options_destroy(opts);
+
+            btck_Block* kblk = btck_block_create(result.block_bytes.data(), result.block_bytes.size());
+            if (!kctx || !kblk) {
+                std::cerr << "[dbg] Kernel CheckBlock: setup failure" << "\n";
+            } else {
+                uint8_t mode = 0; uint32_t reason = 0;
+                // Use merklestructure checks; POW is not required for block proposal validation.
+                int rc = btck_check_block_context_free(kctx, kblk, BTCK_SANITY_CHECK_MERKLE, &mode, &reason);
+                if (rc < 0) {
+                    std::cerr << "[dbg] Kernel CheckBlock: internal error" << "\n";
+                } else if (mode == btck_ValidationMode_VALID) {
+                    std::cout << "Kernel CheckBlock: VALID (context-free)" << "\n";
+                } else if (mode == btck_ValidationMode_INVALID) {
+                    std::cout << "Kernel CheckBlock: INVALID (" << reason_to_cstr(reason) << ")" << "\n";
+                } else {
+                    std::cout << "Kernel CheckBlock: ERROR (mode=" << int(mode) << ", reason=" << reason << ")" << "\n";
+                }
+            }
+            if (kblk) btck_block_destroy(kblk);
+            if (kctx) btck_context_destroy(kctx);
+        }
+
         json proposal = json::object({ {"mode","proposal"}, {"data", blk_hex} });
         json res = rpc.call("getblocktemplate", json::array({ proposal }));
         if (res.is_null()) std::cout << "Block proposal: ACCEPTED (null result)\n";
