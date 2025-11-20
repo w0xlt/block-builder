@@ -1,5 +1,6 @@
 #include "block_assembly.h"
 #include <stdexcept>
+#include <algorithm>
 #include "sha256mini/sha256.h"
 
 namespace blkasm {
@@ -20,6 +21,14 @@ static void write_varint(std::uint64_t v, std::vector<u8>& out) {
     else if (v <= 0xFFFFFFFFULL) { out.push_back(0xFE); write_u32_le(out, u32(v)); }
     else { out.push_back(0xFF); write_u64_le(out, v); }
 }
+// Helper to get varint size without writing
+static std::size_t varint_size(std::uint64_t v) {
+    if (v < 0xFD) return 1;
+    if (v <= 0xFFFF) return 3;
+    if (v <= 0xFFFFFFFFULL) return 5;
+    return 9;
+}
+
 static void append_data(std::vector<u8>& out, const std::vector<u8>& data) { out.insert(out.end(), data.begin(), data.end()); }
 
 static std::vector<u8> script_push_data(const std::vector<u8>& data) {
@@ -230,7 +239,8 @@ static std::vector<u8> build_commitment_script(const std::array<u8,32>& wmr_le, 
 }
 
 BlockAssemblyResult assemble_block_proposal(const GbtBlockTemplateData& in,
-                                            const std::vector<u8>& payout_script)
+                                            const std::vector<u8>& payout_script,
+                                            std::size_t max_weight)
 {
     // --- Endianness calibration (CRITICAL) ---
     if (!in.non_cb_tx_bytes.empty() && in.first_non_cb_expected_txid_le.has_value()) {
@@ -242,42 +252,115 @@ BlockAssemblyResult assemble_block_proposal(const GbtBlockTemplateData& in,
         g_hash_needs_reverse = false;
     }
 
-    // Coinbase
+    // --- Coinbase Preliminary Build (for sizing) ---
+    // Note: The commitment wtxid root is not known yet, but it is always 32 bytes.
+    // so the size of the coinbase transaction is constant for these parameters.
     Tx coinbase = build_coinbase(in.coinbase_value, in.height, in.coinbase_flags, payout_script, in.segwit_active);
+    auto cb_ser_with = coinbase.serialize(true);
+    auto cb_ser_no_wit = coinbase.serialize(false);
+    size_t cb_weight = (cb_ser_no_wit.size() * 3) + cb_ser_with.size();
 
-    // Witness commitment
+    // --- Pruning Logic ---
+    struct TxWeightInfo {
+        size_t base_sz;
+        size_t total_sz;
+        size_t weight;
+        std::vector<u8> stripped_base; // caching stripped version
+    };
+
+    std::vector<TxWeightInfo> tx_infos;
+    tx_infos.reserve(in.non_cb_tx_bytes.size());
+
+    // Calculate weights for all candidate transactions
+    for (const auto& raw : in.non_cb_tx_bytes) {
+        auto base = strip_witness(raw);
+        size_t b = base.size();
+        size_t t = raw.size();
+        // Weight = Base * 3 + Total
+        tx_infos.push_back({b, t, b * 3 + t, std::move(base)});
+    }
+
+    // Determine how many transactions fit
+    // Start with all, then remove from back
+    size_t kept_count = tx_infos.size();
+    while (true) {
+        // Total TX count = 1 (coinbase) + kept_count
+        size_t total_tx_count = 1 + kept_count;
+        
+        // Header Weight = 4 * (80 + VarInt(tx_count))
+        size_t header_weight = 4 * (80 + varint_size(total_tx_count));
+        
+        // Sum of TX weights
+        size_t txs_weight_sum = 0;
+        for (size_t i = 0; i < kept_count; ++i) {
+            txs_weight_sum += tx_infos[i].weight;
+        }
+
+        size_t current_block_weight = header_weight + cb_weight + txs_weight_sum;
+
+        if (current_block_weight <= max_weight) {
+            break; // Fits!
+        }
+
+        if (kept_count == 0) {
+            // Even coinbase doesn't fit? (Unlikely/Impossible given 4M limit)
+            // Break to avoid infinite loop
+            break;
+        }
+
+        kept_count--;
+    }
+
+    // --- Final Assembly with Pruned List ---
+    
+    // Witness commitment (requires calculating wtxid root of kept transactions)
     if (in.segwit_active) {
         std::array<u8,32> z{}; z.fill(0);
-        std::vector<std::array<u8,32>> wtxids_le; wtxids_le.reserve(1+in.non_cb_tx_bytes.size());
+        std::vector<std::array<u8,32>> wtxids_le; wtxids_le.reserve(1 + kept_count);
         wtxids_le.push_back(z); // coinbase wtxid = 0^32
-        for (const auto& txb : in.non_cb_tx_bytes) wtxids_le.push_back(sha256d_LE(txb));
+        
+        // Calculate wtxids for kept transactions
+        for (size_t i=0; i<kept_count; ++i) {
+            // WTxID is sha256d of the full raw transaction (with witness)
+            wtxids_le.push_back(sha256d_LE(in.non_cb_tx_bytes[i]));
+        }
+        
         auto wmr_le = merkle_root(wtxids_le);
         std::vector<u8> nonce32(32,0);
         auto commit_script = build_commitment_script(wmr_le, nonce32);
+        
+        // Update coinbase with actual commitment
         if (coinbase.vout.size()>=2) coinbase.vout[1] = TxOut{0, commit_script};
         else coinbase.vout.push_back(TxOut{0, commit_script});
         coinbase.witness = { { WitnessItem{nonce32} } };
+        
+        // Re-serialize coinbase because content changed (though size shouldn't have)
+        cb_ser_with = coinbase.serialize(true);
+        cb_ser_no_wit = coinbase.serialize(false);
     }
 
-    // Serialize & IDs
-    auto cb_ser_with   = coinbase.serialize(true);
-    auto cb_ser_no_wit = coinbase.serialize(false);
-
     BlockAssemblyResult out;
-    out.coinbase_txid_le = sha256d_LE(cb_ser_no_wit); // LITTLE-ENDIAN bytes
+    out.coinbase_txid_le = sha256d_LE(cb_ser_no_wit);
 
-    std::vector<std::vector<u8>> txs_bytes; txs_bytes.reserve(1+in.non_cb_tx_bytes.size());
-    txs_bytes.push_back(cb_ser_with); for (const auto& b : in.non_cb_tx_bytes) txs_bytes.push_back(b);
+    // Assemble Final Byte Vector
+    std::vector<std::vector<u8>> txs_bytes; 
+    txs_bytes.reserve(1 + kept_count);
+    txs_bytes.push_back(cb_ser_with); 
+    for (size_t i=0; i<kept_count; ++i) {
+        txs_bytes.push_back(in.non_cb_tx_bytes[i]);
+    }
 
-    std::vector<std::array<u8,32>> txids_from_bytes_le; txids_from_bytes_le.reserve(txs_bytes.size());
+    // Compute TXIDs (using cached stripped base to save time)
+    std::vector<std::array<u8,32>> txids_from_bytes_le; 
+    txids_from_bytes_le.reserve(txs_bytes.size());
     txids_from_bytes_le.push_back(out.coinbase_txid_le);
-    for (const auto& txb : in.non_cb_tx_bytes) {
-        auto base = strip_witness(txb);
-        txids_from_bytes_le.push_back(sha256d_LE(base));  // LITTLE-ENDIAN
+    
+    for (size_t i=0; i<kept_count; ++i) {
+        txids_from_bytes_le.push_back(sha256d_LE(tx_infos[i].stripped_base));
     }
     out.txids_from_bytes_le = txids_from_bytes_le;
 
-    // Merkle root from bytes (authoritative)
+    // Merkle root
     out.merkle_root_le = merkle_root(out.txids_from_bytes_le);
 
     // Header + full block
@@ -290,8 +373,33 @@ BlockAssemblyResult assemble_block_proposal(const GbtBlockTemplateData& in,
     blk.nonce   = 0;
     blk.txs     = txs_bytes;
     out.block_bytes = blk.serialize();
+    
+    // Final weight calculation
+    size_t base_size_sum = 80 + varint_size(txs_bytes.size()) + cb_ser_no_wit.size();
+    for(size_t i=0; i<kept_count; ++i) base_size_sum += tx_infos[i].base_sz;
+    
+    out.weight = (base_size_sum * 3) + out.block_bytes.size();
 
     return out;
+}
+
+bool would_block_exceed_limit(const GbtBlockTemplateData& in,
+                              const std::vector<u8>& payout_script,
+                              const std::vector<std::vector<u8>>& extra_txs,
+                              std::size_t max_weight)
+{
+    // Create a temporary copy of inputs and append extra transactions
+    GbtBlockTemplateData temp_data = in;
+    temp_data.non_cb_tx_bytes.insert(temp_data.non_cb_tx_bytes.end(),
+                                     extra_txs.begin(), extra_txs.end());
+
+    // Assemble with a very high limit to allow all inputs to be processed,
+    // then check the resulting weight manually.
+    // Note: We can't use max_weight here directly because assemble_block_proposal
+    // would prune the TXs we are trying to test!
+    BlockAssemblyResult res = assemble_block_proposal(temp_data, payout_script, SIZE_MAX);
+
+    return res.weight > max_weight;
 }
 
 } // namespace blkasm
